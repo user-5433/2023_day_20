@@ -1,52 +1,46 @@
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use thiserror::Error;
-use crate::module::{Module, Pulse, Signal};
-use crate::modules::{
-    Broadcaster,
-    Conjunction,
-    FlipFlop,
-};
+use crate::module::{Gate, ModuleKind, Pulse};
+use crate::modules::{Modules, ModulesError};
 
 #[derive(Debug, Error)]
 pub enum ParseError {
-    #[error("Invalid line format: `{content}`")]
-    InvalidLine {
-        content: String,
-    },
+    #[error("Invalid line format: `{0}`")]
+    InvalidLine(String),
 
-    #[error("Empty module name: `{content}`")]
-    EmptyModuleName {
-        content: String,
-    },
+    #[error("Empty module name: `{0}`")]
+    EmptyModuleName(String),
 
-    #[error("Unknown module definition: `{content}`")]
-    UnknownModuleType {
-        content: String,
-    },
+    #[error("Unknown module definition: `{0}`")]
+    UnknownModuleType(String),
 
-    #[error("Empty output name: `{content}`")]
-    EmptyOutput {
-        content: String,
-    },
+    #[error("Empty output name: `{0}`")]
+    EmptyOutput(String),
+}
 
-    #[error("Duplicate module definition: `{content}`")]
-    DuplicateModule {
-        content: String,
-    },
+#[derive(Debug, Error)]
+pub enum NetworkError {
+    #[error(transparent)]
+    Parse(#[from] ParseError),
 
-    #[error("Missing broadcaster")]
-    MissingBroadcaster,
+    #[error(transparent)]
+    Modules(#[from] ModulesError),
+}
+
+struct Signal {
+    sender: String,
+    receiver: String,
+    pulse: Pulse,
 }
 
 pub struct Network {
-    modules: HashMap<String, Box<dyn Module>>,
+    modules: Modules,
 }
 
 impl Network {
-    pub fn parse(input: &str) -> Result<Self, ParseError> {
-        let mut modules: HashMap<String,Box<dyn Module>> = HashMap::new();
-        let mut connections = Vec::new();
+    pub fn parse(input: &str) -> Result<Self, NetworkError> {
+        let mut gates = Vec::new();
 
         for line in input.lines() {
             let line = line.trim();
@@ -56,95 +50,52 @@ impl Network {
             }
 
             let (left, right) = line
-                .split_once(" -> ")
-                .ok_or_else(|| ParseError::InvalidLine {
-                    content: line.to_string(),
+                .split_once("->")
+                .ok_or_else(|| {
+                    ParseError::InvalidLine(line.to_string())
                 })?;
 
             let left = left.trim();
             let right = right.trim();
 
             if left.is_empty() {
-                return Err(ParseError::EmptyModuleName {
-                    content: line.to_string(),
-                });
+                return Err(
+                    ParseError::EmptyModuleName(line.to_string()).into()
+                );
+            }
+
+            let (name, kind) = ModuleKind::from_definition(left)
+                .ok_or_else(|| {
+                    ParseError::UnknownModuleType(line.to_string())
+                })?;
+
+            if name.is_empty() {
+                return Err(
+                    ParseError::EmptyModuleName(line.to_string()).into()
+                );
             }
 
             let outputs: Vec<String> = right
                 .split(',')
-                .map(|s| s.trim().to_string())
+                .map(|output| output.trim().to_string())
                 .collect();
 
-            if outputs.iter().any(|s| s.is_empty()) {
-                return Err(ParseError::EmptyOutput {
-                    content: line.to_string(),
-                });
+            if outputs.iter().any(|output| output.is_empty()) {
+                return Err(
+                    ParseError::EmptyOutput(line.to_string()).into()
+                );
             }
 
-            let (name, kind) = if left == "broadcaster" {
-                ("broadcaster", 'b')
-            } else if let Some(name) = left.strip_prefix('%') {
-                (name, '%')
-            } else if let Some(name) = left.strip_prefix('&') {
-                (name, '&')
-            } else {
-                return Err(ParseError::UnknownModuleType {
-                    content: line.to_string(),
-                });
-            };
-
-            if name.is_empty() {
-                return Err(ParseError::EmptyModuleName {
-                    content: line.to_string(),
-                });
-            }
-
-            if modules.contains_key(name) {
-                return Err(ParseError::DuplicateModule {
-                    content: line.to_string(),
-                });
-            }
-
-            connections.push((
-                name.to_string(),
-                outputs.clone(),
-            ));
-
-            let module: Box<dyn Module> = match kind {
-                'b' => Box::new(Broadcaster {
-                    outputs,
-                }),
-                '%' => Box::new(FlipFlop {
-                    is_on: false,
-                    outputs,
-                }),
-                '&' => Box::new(Conjunction {
-                    memory: HashMap::new(),
-                    outputs,
-                }),
-                _ => {
-                    return Err(ParseError::UnknownModuleType {
-                        content: line.to_string(),
-                    });
-                }
-            };
-
-            modules.insert(name.to_string(), module);
+            gates.push(Gate {
+                name: name.to_string(),
+                kind,
+                outputs,
+            });
         }
 
-        if !modules.contains_key("broadcaster") {
-            return Err(ParseError::MissingBroadcaster);
-        }
+        let modules = Modules::new(gates)?;
 
-        for (sender, outputs) in connections {
-            for receiver in outputs {
-                if let Some(module) = modules.get_mut(&receiver) {
-                    module.add_input(&sender);
-                }
-            }
-        }
-
-        Ok(Network { modules })
+        Ok(Self { modules })
     }
 
     pub fn press_button(&mut self) -> (usize, usize) {
@@ -160,27 +111,28 @@ impl Network {
         let mut high_count = 0;
 
         while let Some(signal) = queue.pop_front() {
-            match signal.pulse {
+            let Signal {
+                sender,
+                receiver,
+                pulse,
+            } = signal;
+
+            match pulse {
                 Pulse::Low => low_count += 1,
                 Pulse::High => high_count += 1,
             }
 
-            let outputs = match self.modules.get_mut(&signal.receiver) {
-                Some(module) => {
-                    module.receive(
-                        &signal.sender,
-                        signal.pulse,
-                    )
-                }
+            let outputs = self.modules.receive(
+                &receiver,
+                &sender,
+                pulse,
+            );
 
-                None => vec![],
-            };
-
-            for (receiver, pulse) in outputs {
+            for (next_receiver, next_pulse) in outputs.into_iter() {
                 queue.push_back(Signal {
-                    sender: signal.receiver.clone(),
-                    receiver,
-                    pulse,
+                    sender: receiver.clone(),
+                    receiver: next_receiver,
+                    pulse: next_pulse,
                 });
             }
         }
